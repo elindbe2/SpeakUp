@@ -1,0 +1,903 @@
+// SpeakUp front end: load an article, split it into chunks, play neural-voice audio chunk by chunk.
+const $ = (id) => document.getElementById(id);
+const audio = $("audio");
+const player = $("player");
+
+const CHARS_PER_SEC = 15; // rough speaking speed at 1x, for "time left"
+const MAX_CHUNK = 420;
+const FIRST_CHUNK = 180; // short first chunk so playback starts quickly
+const PREFETCH = 3;
+
+// ---------- storage ----------
+const store = {
+  get(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(`speakup.${key}`)) ?? fallback; } catch { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(`speakup.${key}`, JSON.stringify(value)); return true; } catch { return false; }
+  },
+};
+
+const settings = Object.assign(
+  { voice: null, rate: 1, follow: true, skipHeadings: false },
+  store.get("settings", {})
+);
+const saveSettings = () => store.set("settings", settings);
+
+function hash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36);
+}
+
+function loadDocs() { return store.get("docs", []); }
+function saveDoc(doc) {
+  let docs = loadDocs().filter((d) => d.id !== doc.id);
+  docs.unshift({ ...doc, savedAt: Date.now() });
+  docs = docs.slice(0, 25);
+  // localStorage is small: drop the oldest documents until it fits.
+  while (docs.length && !store.set("docs", docs)) docs.pop();
+}
+function savePosition() {
+  if (!state.doc) return;
+  const docs = loadDocs();
+  const d = docs.find((x) => x.id === state.doc.id);
+  if (d) { d.pos = state.idx; store.set("docs", docs); }
+}
+
+// ---------- text ----------
+const segmenter = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: "sentence" }) : null;
+const ABBREV = /\b(mr|mrs|ms|dr|prof|sr|jr|st|mt|vs|etc|inc|ltd|co|no|fig|approx|e\.g|i\.e|u\.s)\.\s*$/i;
+function sentences(text) {
+  const raw = segmenter
+    ? [...segmenter.segment(text)].map((s) => s.segment).filter((s) => s.trim())
+    : text.match(/[^.!?…]+(?:[.!?…]+["'”’)\]]*\s*|$)/g) || [text];
+  // Don't split after "Mr." and friends.
+  const out = [];
+  for (const s of raw) {
+    if (out.length && ABBREV.test(out[out.length - 1])) out[out.length - 1] += s;
+    else out.push(s);
+  }
+  return out;
+}
+
+// Break a long sentence at commas, then at spaces.
+function splitLong(s, max) {
+  if (s.length <= max) return [s];
+  const out = [];
+  let rest = s;
+  while (rest.length > max) {
+    let cut = Math.max(rest.lastIndexOf(", ", max), rest.lastIndexOf("; ", max), rest.lastIndexOf(" – ", max), rest.lastIndexOf(" — ", max));
+    if (cut < max * 0.4) cut = rest.lastIndexOf(" ", max);
+    if (cut <= 0) cut = max;
+    out.push(rest.slice(0, cut + 1));
+    rest = rest.slice(cut + 1);
+  }
+  if (rest.trim()) out.push(rest);
+  return out;
+}
+
+function speakable(text, heading) {
+  let t = text
+    .replace(/https?:\/\/\S+/g, " link ")
+    .replace(/\bwww\.\S+/g, " link ")
+    .replace(/[*_#>`~|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (heading && !/[.!?:]$/.test(t)) t += ".";
+  return t;
+}
+
+function buildChunks(paragraphs) {
+  const chunks = [];
+  paragraphs.forEach((p, pi) => {
+    let buf = "";
+    const flush = () => {
+      if (buf.trim()) chunks.push({ pi, text: buf, heading: p.heading });
+      buf = "";
+    };
+    for (const s of sentences(p.text)) {
+      const limit = chunks.length === 0 ? FIRST_CHUNK : MAX_CHUNK;
+      for (const piece of splitLong(s, MAX_CHUNK)) {
+        if (buf && buf.length + piece.length > limit) flush();
+        buf += piece;
+      }
+    }
+    flush();
+  });
+  chunks.forEach((c) => (c.spoken = speakable(c.text, c.heading)));
+  return chunks.filter((c) => /[\p{L}\p{N}]/u.test(c.spoken));
+}
+
+function splitPlainText(text) {
+  return text
+    .replace(/\r/g, "")
+    .split(/\n\s*\n|\n(?=\s*[-*•\d]+[.)]?\s)/)
+    .map((p) => p.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+// ---------- state ----------
+const state = {
+  doc: null,
+  chunks: [],
+  idx: 0,
+  playing: false, // user intent: should audio be playing?
+  voices: [],
+  deviceVoices: [],
+  retries: 0,
+  playToken: 0,
+  sleepAt: null, // timestamp, or "end"
+  lastUserScroll: 0,
+};
+
+const isDevice = (v) => String(v || "").startsWith("device:");
+
+// ---------- views ----------
+function showHome(push = true) {
+  $("homeView").hidden = false;
+  $("readerView").hidden = true;
+  renderRecent();
+  if (push && location.hash === "#read") history.back();
+  window.scrollTo(0, 0);
+}
+function showReader(push = true) {
+  $("homeView").hidden = true;
+  $("readerView").hidden = false;
+  player.hidden = false;
+  if (push && location.hash !== "#read") history.pushState({ read: true }, "", "#read");
+}
+window.addEventListener("popstate", () => {
+  if (location.hash === "#read" && state.doc) showReader(false);
+  else showHome(false);
+});
+$("homeBtn").addEventListener("click", () => showHome());
+
+function renderRecent() {
+  const docs = loadDocs();
+  $("recentSection").hidden = !docs.length;
+  const list = $("recentList");
+  list.innerHTML = "";
+  for (const d of docs) {
+    const total = d.chunkCount || 1;
+    const pct = Math.min(100, Math.round(((d.pos || 0) / total) * 100));
+    const li = document.createElement("li");
+    const open = document.createElement("button");
+    open.className = "open";
+    open.innerHTML = `<span class="title"></span><span class="info"></span>`;
+    open.querySelector(".title").textContent = d.title;
+    open.querySelector(".info").textContent = [d.siteName, pct ? `${pct}% listened` : "Not started"].filter(Boolean).join(" · ");
+    open.addEventListener("click", () => openDoc(d, d.pos || 0));
+    const del = document.createElement("button");
+    del.className = "icon-btn del";
+    del.setAttribute("aria-label", `Remove ${d.title}`);
+    del.textContent = "✕";
+    del.addEventListener("click", () => {
+      store.set("docs", loadDocs().filter((x) => x.id !== d.id));
+      renderRecent();
+    });
+    li.append(open, del);
+    list.append(li);
+  }
+}
+$("clearRecent").addEventListener("click", () => {
+  store.set("docs", []);
+  renderRecent();
+});
+
+function renderArticle() {
+  const { doc, chunks } = state;
+  const meta = $("articleMeta");
+  meta.textContent = "";
+  if (doc.url) {
+    const a = document.createElement("a");
+    a.href = doc.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.textContent = doc.siteName || new URL(doc.url).hostname;
+    meta.append(a);
+  }
+  if (doc.byline) meta.append(` · ${doc.byline}`);
+  const mins = Math.max(1, Math.round(chunks.reduce((n, c) => n + c.spoken.length, 0) / CHARS_PER_SEC / 60));
+  meta.append(`${meta.textContent ? " · " : ""}${mins} min listen`);
+
+  const body = $("articleBody");
+  body.innerHTML = "";
+  const paraEls = doc.paragraphs.map((p, pi) => {
+    const el = document.createElement(p.heading ? (pi === 0 ? "h2" : "h3") : "p");
+    el.className = "para";
+    return el;
+  });
+  chunks.forEach((c, i) => {
+    const span = document.createElement("span");
+    span.className = "chunk";
+    span.dataset.i = i;
+    span.textContent = c.text;
+    const el = paraEls[c.pi];
+    if (el.childNodes.length) el.append(" ");
+    el.append(span);
+  });
+  // Paragraphs with nothing speakable still show, just not clickable.
+  doc.paragraphs.forEach((p, pi) => {
+    if (!paraEls[pi].childNodes.length) paraEls[pi].textContent = p.text;
+  });
+  body.append(...paraEls);
+}
+
+$("articleBody").addEventListener("click", (e) => {
+  const span = e.target.closest(".chunk");
+  if (!span) return;
+  if (window.getSelection()?.toString()) return; // user is selecting text
+  unlockAudio();
+  jumpTo(Number(span.dataset.i), true);
+});
+
+for (const ev of ["wheel", "touchmove"]) {
+  window.addEventListener(ev, () => (state.lastUserScroll = Date.now()), { passive: true });
+}
+
+function markCurrent(scroll = true) {
+  const body = $("articleBody");
+  body.querySelectorAll(".chunk.current").forEach((el) => el.classList.remove("current"));
+  body.querySelectorAll(".chunk").forEach((el) => el.classList.toggle("done", Number(el.dataset.i) < state.idx));
+  const cur = body.querySelector(`.chunk[data-i="${state.idx}"]`);
+  if (!cur) return;
+  cur.classList.add("current");
+  if (scroll && settings.follow && !document.hidden && !$("readerView").hidden && Date.now() - state.lastUserScroll > 4000) {
+    const r = cur.getBoundingClientRect();
+    const playerTop = player.getBoundingClientRect().top;
+    if (r.top < 80 || r.bottom > playerTop - 20) {
+      cur.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }
+}
+
+// ---------- loading content ----------
+function looksLikeUrl(s) {
+  const t = s.trim();
+  if (/^https?:\/\/\S+$/i.test(t)) return t;
+  if (/^(www\.)?[\w-]+(\.[\w-]+)+(\/\S*)?$/i.test(t) && !/\s/.test(t)) return `https://${t}`;
+  // Shared from another app: "Some headline https://site/article"
+  const urls = t.match(/https?:\/\/\S+/g);
+  if (urls?.length === 1 && t.length < 400) return urls[0];
+  return null;
+}
+
+async function loadInput(raw, titleHint) {
+  const err = $("formError");
+  err.hidden = true;
+  const text = raw.trim();
+  if (!text) {
+    err.textContent = "Paste a link or some text first.";
+    err.hidden = false;
+    return null;
+  }
+  const url = looksLikeUrl(text);
+  if (url) {
+    const btn = $("goBtn");
+    const label = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "Fetching article…";
+    try {
+      const res = await fetch(`/api/extract?url=${encodeURIComponent(url)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Couldn't load that page.");
+      return { id: hash(data.url), ...data };
+    } catch (e) {
+      err.textContent = e.message === "Failed to fetch" ? "No connection. Check your internet and try again." : e.message;
+      err.hidden = false;
+      return null;
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = label;
+    }
+  }
+  const paras = splitPlainText(text);
+  const first = paras[0] || "Pasted text";
+  const title = titleHint || (first.length > 80 ? `${first.slice(0, 77).replace(/\s+\S*$/, "")}…` : first);
+  return {
+    id: hash(text),
+    title,
+    siteName: "Pasted text",
+    url: null,
+    byline: null,
+    paragraphs: paras.map((t) => ({ text: t, heading: false })),
+  };
+}
+
+function openDoc(doc, pos = 0) {
+  stopPlayback();
+  clearAudioCache();
+  state.doc = doc;
+  state.chunks = buildChunks(doc.paragraphs);
+  state.idx = pos >= state.chunks.length - 1 ? 0 : Math.max(0, pos);
+  doc.chunkCount = state.chunks.length;
+  saveDoc({ ...doc, pos: state.idx });
+  renderArticle();
+  showReader();
+  window.scrollTo(0, 0);
+  markCurrent(state.idx > 0);
+  updateProgress();
+  updateMediaMetadata();
+  setPlayerError(null);
+  prefetch(state.idx);
+}
+
+$("inputForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  unlockAudio();
+  const doc = await loadInput($("input").value);
+  if (!doc) return;
+  $("input").value = "";
+  openDoc(doc, loadDocs().find((d) => d.id === doc.id)?.pos || 0);
+  // Start reading straight away: the tap counts as permission to play.
+  play();
+});
+
+$("pasteBtn").addEventListener("click", async () => {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) {
+      $("input").value = text;
+      $("formError").hidden = true;
+      if (looksLikeUrl(text)) $("inputForm").requestSubmit();
+      return;
+    }
+  } catch {}
+  $("input").focus();
+  $("formError").textContent = "Couldn't read the clipboard. Long-press the box and choose Paste.";
+  $("formError").hidden = false;
+});
+
+// ---------- audio ----------
+// A few frames of silent MP3, built in memory. Playing it inside a tap "unlocks" the
+// <audio> element on iOS so later chunks can play without another tap.
+let unlocked = false;
+const silentUrl = (() => {
+  const frame = new Uint8Array(417);
+  frame.set([0xff, 0xfb, 0x90, 0xc0]); // MPEG-1 Layer III, 128 kbps, 44.1 kHz, mono; zero data = silence
+  const all = new Uint8Array(frame.length * 4);
+  for (let i = 0; i < 4; i++) all.set(frame, i * frame.length);
+  return URL.createObjectURL(new Blob([all], { type: "audio/mpeg" }));
+})();
+function unlockAudio() {
+  if (unlocked) return;
+  unlocked = true;
+  if (!audio.src) {
+    audio.src = silentUrl;
+    audio.play().catch(() => {});
+  }
+  // Warm up speech synthesis too, for device voices.
+  if ("speechSynthesis" in window) speechSynthesis.getVoices();
+}
+
+function ttsUrl(i, voice = settings.voice) {
+  return new URL(`/api/tts?voice=${encodeURIComponent(voice)}&text=${encodeURIComponent(state.chunks[i].spoken)}`, location.href).href;
+}
+const isOurAudio = () => audio.src.includes("/api/tts?");
+
+// Ask the server to start making the next few chunks now, so they're ready (or already
+// streaming) by the time we need them.
+const prefetched = new Set();
+function prefetch(from) {
+  if (isDevice(settings.voice) || !settings.voice) return;
+  const texts = [];
+  for (let j = from; j < Math.min(state.chunks.length, from + PREFETCH); j++) {
+    const key = `${settings.voice}|${state.chunks[j].spoken}`;
+    if (prefetched.has(key)) continue;
+    prefetched.add(key);
+    texts.push(state.chunks[j].spoken);
+  }
+  if (!texts.length) return;
+  fetch("/api/tts/prefetch", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ voice: settings.voice, texts }),
+    keepalive: true,
+  }).catch(() => {
+    texts.forEach((t) => prefetched.delete(`${settings.voice}|${t}`));
+  });
+}
+function clearAudioCache() {
+  prefetched.clear();
+}
+
+function setLoading(on) { player.classList.toggle("loading", on); }
+function setPlayingUI(on) {
+  player.classList.toggle("playing", on);
+  $("playBtn").setAttribute("aria-label", on ? "Pause" : "Play");
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = on ? "playing" : "paused";
+}
+
+function setPlayerError(msg, { retry = false } = {}) {
+  const el = $("playerError");
+  if (!msg) { el.hidden = true; return; }
+  el.textContent = msg + " ";
+  if (retry) {
+    const b = document.createElement("button");
+    b.textContent = "Try again";
+    b.addEventListener("click", () => { setPlayerError(null); play(); });
+    el.append(b);
+  }
+  if (state.deviceVoices.length && !isDevice(settings.voice)) {
+    const b = document.createElement("button");
+    b.textContent = "Use device voice";
+    b.addEventListener("click", () => {
+      setVoice(`device:${bestDeviceVoice().voiceURI}`);
+      setPlayerError(null);
+      play();
+    });
+    el.append(b);
+  }
+  el.hidden = false;
+}
+
+async function playIndex(i) {
+  if (i >= state.chunks.length) return finished();
+  state.idx = i;
+  state.playing = true;
+  const token = ++state.playToken;
+  markCurrent();
+  updateProgress();
+  savePositionSoon();
+  setPlayingUI(true);
+  setPlayerError(null);
+
+  if (isDevice(settings.voice)) return speakDevice(i, token);
+
+  setLoading(true);
+  state.retries = 0;
+  prefetch(i + 1);
+  startAudio(ttsUrl(i), token);
+}
+
+function startAudio(url, token) {
+  audio.src = url;
+  audio.defaultPlaybackRate = settings.rate;
+  audio.playbackRate = settings.rate;
+  if ("preservesPitch" in audio) audio.preservesPitch = true;
+  audio.play().catch((e) => {
+    if (token !== state.playToken || e.name === "AbortError") return;
+    if (e.name === "NotAllowedError") {
+      state.playing = false;
+      setPlayingUI(false);
+      setLoading(false);
+      setPlayerError("Tap play to start.");
+    }
+    // Other failures surface through the "error" event below.
+  });
+}
+
+audio.addEventListener("playing", () => {
+  if (isOurAudio()) setLoading(false);
+});
+audio.addEventListener("waiting", () => {
+  if (isOurAudio() && state.playing) setLoading(true);
+});
+audio.addEventListener("error", () => {
+  if (!isOurAudio() || !state.playing) return;
+  const token = state.playToken;
+  if (state.retries < 2) {
+    state.retries++;
+    setTimeout(() => {
+      if (token === state.playToken) startAudio(`${ttsUrl(state.idx)}&retry=${state.retries}`, token);
+    }, 1000 * state.retries);
+    return;
+  }
+  state.playing = false;
+  setLoading(false);
+  setPlayingUI(false);
+  setPlayerError(navigator.onLine === false ? "You're offline." : "The voice service didn't respond.", { retry: true });
+});
+
+audio.addEventListener("ended", () => {
+  if (!state.playing || !isOurAudio()) return;
+  advance();
+});
+audio.addEventListener("timeupdate", () => {
+  updateProgress();
+  checkSleep();
+});
+audio.addEventListener("pause", () => {
+  // Paused by the system (headphones unplugged, phone call, another app).
+  if (state.playing && !audio.ended && isOurAudio() && !player.classList.contains("loading")) {
+    state.playing = false;
+    setPlayingUI(false);
+  }
+});
+audio.addEventListener("play", () => {
+  if (isOurAudio() && !state.playing) {
+    state.playing = true;
+    setPlayingUI(true);
+  }
+});
+
+function nextIndex(i) {
+  let n = i + 1;
+  if (settings.skipHeadings) while (n < state.chunks.length && state.chunks[n].heading) n++;
+  return n;
+}
+
+function advance() {
+  if (state.sleepAt === "end" && nextIndex(state.idx) >= state.chunks.length) state.sleepAt = null;
+  if (checkSleep()) return;
+  playIndex(nextIndex(state.idx));
+}
+
+function finished() {
+  state.playing = false;
+  state.idx = state.chunks.length - 1;
+  setPlayingUI(false);
+  updateProgress(1);
+  const docs = loadDocs();
+  const d = docs.find((x) => x.id === state.doc?.id);
+  if (d) { d.pos = state.chunks.length; store.set("docs", docs); }
+  state.idx = 0; // next press of play starts over
+  markCurrent(false);
+}
+
+function play() {
+  if (!state.chunks.length) return;
+  if (!settings.voice) return setPlayerError("No voices are available right now.");
+  unlockAudio();
+  if (!isDevice(settings.voice) && isOurAudio() && audio.src.startsWith(ttsUrl(state.idx)) && audio.paused && !audio.ended && audio.currentTime > 0) {
+    state.playing = true;
+    setPlayingUI(true);
+    audio.playbackRate = settings.rate;
+    audio.play().catch(() => playIndex(state.idx));
+    return;
+  }
+  playIndex(state.idx);
+}
+
+function pause() {
+  state.playing = false;
+  state.playToken++;
+  setLoading(false);
+  setPlayingUI(false);
+  audio.pause();
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  savePosition();
+}
+
+function stopPlayback() {
+  pause();
+  audio.removeAttribute("src");
+  audio.load();
+}
+
+function jumpTo(i, autoplay = state.playing) {
+  i = Math.max(0, Math.min(state.chunks.length - 1, i));
+  if (autoplay) return playIndex(i);
+  state.playToken++;
+  audio.pause();
+  audio.removeAttribute("src");
+  state.idx = i;
+  markCurrent();
+  updateProgress();
+  savePositionSoon();
+  prefetch(i);
+}
+
+$("playBtn").addEventListener("click", () => (state.playing ? pause() : play()));
+$("prevBtn").addEventListener("click", () => {
+  if (!isDevice(settings.voice) && state.playing && audio.currentTime > 3) {
+    audio.currentTime = 0;
+    return;
+  }
+  jumpTo(state.idx - 1);
+});
+$("nextBtn").addEventListener("click", () => jumpTo(nextIndex(state.idx)));
+
+let saveTimer;
+function savePositionSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(savePosition, 1500);
+}
+window.addEventListener("pagehide", savePosition);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) savePosition();
+  else markCurrent();
+});
+
+// ---------- device voices (fallback) ----------
+function loadDeviceVoices() {
+  if (!("speechSynthesis" in window)) return;
+  const voices = speechSynthesis.getVoices();
+  state.deviceVoices = voices;
+  renderVoices();
+}
+if ("speechSynthesis" in window) {
+  loadDeviceVoices();
+  speechSynthesis.addEventListener?.("voiceschanged", loadDeviceVoices);
+}
+
+function bestDeviceVoice() {
+  const lang = (navigator.language || "en").slice(0, 2);
+  const vs = state.deviceVoices.filter((v) => v.lang?.toLowerCase().startsWith(lang));
+  const pool = vs.length ? vs : state.deviceVoices;
+  const score = (v) => (/natural|neural|premium|enhanced/i.test(v.name) ? 3 : 0) + (/google|siri|samantha/i.test(v.name) ? 1 : 0) + (v.default ? 0.5 : 0);
+  return [...pool].sort((a, b) => score(b) - score(a))[0];
+}
+
+function speakDevice(i, token) {
+  const synth = window.speechSynthesis;
+  const voice = state.deviceVoices.find((v) => `device:${v.voiceURI}` === settings.voice);
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(state.chunks[i].spoken);
+  if (voice) { u.voice = voice; u.lang = voice.lang; }
+  u.rate = Math.min(settings.rate, 2.5);
+  u.onend = () => {
+    if (token === state.playToken && state.playing) advance();
+  };
+  u.onerror = (e) => {
+    if (token !== state.playToken || e.error === "interrupted" || e.error === "canceled") return;
+    state.playing = false;
+    setPlayingUI(false);
+    setPlayerError("This browser's built-in voice failed. Pick a different voice.");
+  };
+  synth.speak(u);
+}
+
+// ---------- progress ----------
+function updateProgress(forceFrac) {
+  const n = state.chunks.length || 1;
+  let frac;
+  if (forceFrac != null) frac = forceFrac;
+  else {
+    let within = 0;
+    if (!isDevice(settings.voice) && isOurAudio() && state.chunks[state.idx]) {
+      // While a chunk is still streaming its duration is unknown, so estimate it.
+      const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : state.chunks[state.idx].spoken.length / CHARS_PER_SEC;
+      within = Math.min(1, audio.currentTime / d);
+    }
+    frac = (state.idx + (within || 0)) / n;
+  }
+  $("progressFill").style.width = `${(frac * 100).toFixed(2)}%`;
+  $("progressBar").setAttribute("aria-valuenow", Math.round(frac * 100));
+  const remainingChars = state.chunks.slice(state.idx).reduce((s, c) => s + c.spoken.length, 0);
+  const mins = Math.round(remainingChars / CHARS_PER_SEC / settings.rate / 60);
+  $("timeLeft").textContent = forceFrac === 1 ? "Done" : mins < 1 ? "<1 min left" : `${mins} min left`;
+}
+
+function seekFromPointer(e) {
+  const r = $("progressBar").getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  return Math.min(state.chunks.length - 1, Math.floor(frac * state.chunks.length));
+}
+$("progressBar").addEventListener("pointerdown", (e) => {
+  const bar = $("progressBar");
+  bar.setPointerCapture(e.pointerId);
+  const move = (ev) => {
+    const i = seekFromPointer(ev);
+    $("progressFill").style.width = `${(i / state.chunks.length) * 100}%`;
+  };
+  const up = (ev) => {
+    bar.removeEventListener("pointermove", move);
+    bar.removeEventListener("pointerup", up);
+    state.lastUserScroll = 0;
+    jumpTo(seekFromPointer(ev));
+  };
+  bar.addEventListener("pointermove", move);
+  bar.addEventListener("pointerup", up);
+});
+$("progressBar").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") jumpTo(state.idx + 1);
+  if (e.key === "ArrowLeft") jumpTo(state.idx - 1);
+});
+
+// ---------- lock screen / headphone controls ----------
+function updateMediaMetadata() {
+  if (!("mediaSession" in navigator) || !state.doc) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: state.doc.title,
+    artist: state.doc.siteName || "SpeakUp",
+    album: "SpeakUp",
+    artwork: [
+      { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+  });
+}
+if ("mediaSession" in navigator) {
+  const ms = navigator.mediaSession;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
+  set("play", () => play());
+  set("pause", () => pause());
+  set("stop", () => pause());
+  set("previoustrack", () => jumpTo(state.idx - 1));
+  set("nexttrack", () => jumpTo(nextIndex(state.idx)));
+  set("seekbackward", () => {
+    if (!isDevice(settings.voice) && audio.currentTime > 5) audio.currentTime -= 10;
+    else jumpTo(state.idx - 1);
+  });
+  set("seekforward", () => {
+    if (!isDevice(settings.voice) && Number.isFinite(audio.duration) && audio.duration - audio.currentTime > 10) audio.currentTime += 10;
+    else jumpTo(nextIndex(state.idx));
+  });
+}
+
+// ---------- keyboard ----------
+document.addEventListener("keydown", (e) => {
+  if (e.target.matches("textarea, input") || $("readerView").hidden) return;
+  if (e.key === " " || e.key === "k") { e.preventDefault(); state.playing ? pause() : play(); }
+  if (e.key === "ArrowRight" || e.key === "l") jumpTo(nextIndex(state.idx));
+  if (e.key === "ArrowLeft" || e.key === "j") jumpTo(state.idx - 1);
+});
+
+// ---------- settings ----------
+const dialog = $("settings");
+$("settingsBtn").addEventListener("click", () => {
+  renderVoices();
+  dialog.showModal();
+});
+dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
+$("speedBtn").addEventListener("click", () => {
+  const steps = [1, 1.25, 1.5, 1.75, 2, 2.5, 0.75];
+  const i = steps.findIndex((s) => Math.abs(s - settings.rate) < 0.01);
+  setRate(steps[(i + 1) % steps.length]);
+});
+
+function fmtRate(r) { return `${Number(r.toFixed(2))}×`; }
+function setRate(r) {
+  settings.rate = Math.min(3, Math.max(0.5, r));
+  saveSettings();
+  audio.playbackRate = settings.rate;
+  audio.defaultPlaybackRate = settings.rate;
+  $("speedBtn").textContent = fmtRate(settings.rate);
+  $("speedLabel").textContent = fmtRate(settings.rate);
+  $("speedRange").value = settings.rate;
+  document.querySelectorAll("[data-speed]").forEach((b) => b.classList.toggle("active", Math.abs(Number(b.dataset.speed) - settings.rate) < 0.01));
+  updateProgress();
+}
+$("speedRange").addEventListener("input", (e) => setRate(Number(e.target.value)));
+document.querySelectorAll("[data-speed]").forEach((b) => b.addEventListener("click", () => setRate(Number(b.dataset.speed))));
+
+$("followToggle").checked = settings.follow;
+$("followToggle").addEventListener("change", (e) => { settings.follow = e.target.checked; saveSettings(); });
+$("skipHeadingsToggle").checked = settings.skipHeadings;
+$("skipHeadingsToggle").addEventListener("change", (e) => { settings.skipHeadings = e.target.checked; saveSettings(); });
+
+document.querySelectorAll("[data-sleep]").forEach((b) =>
+  b.addEventListener("click", () => {
+    const v = b.dataset.sleep;
+    state.sleepAt = v === "0" ? null : v === "end" ? "end" : Date.now() + Number(v) * 60000;
+    document.querySelectorAll("[data-sleep]").forEach((x) => x.classList.toggle("active", x === b && v !== "0"));
+  })
+);
+function checkSleep() {
+  if (typeof state.sleepAt === "number" && Date.now() >= state.sleepAt) {
+    state.sleepAt = null;
+    document.querySelectorAll("[data-sleep]").forEach((x) => x.classList.remove("active"));
+    pause();
+    return true;
+  }
+  if (state.sleepAt === "end" && state.idx >= state.chunks.length - 1 && audio.ended) {
+    state.sleepAt = null;
+  }
+  return false;
+}
+
+function setVoice(id) {
+  if (id === settings.voice) return;
+  const wasPlaying = state.playing;
+  if (wasPlaying) pause();
+  settings.voice = id;
+  saveSettings();
+  clearAudioCache();
+  audio.removeAttribute("src");
+  renderVoices();
+  if (wasPlaying) play();
+  else if (state.doc) prefetch(state.idx);
+}
+
+let previewAudio;
+function previewVoice(v) {
+  if (previewAudio) previewAudio.pause();
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  const text = `Hi, I'm ${v.name}. This is how I'll sound reading your articles.`;
+  if (isDevice(v.id)) {
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = v.native;
+    u.rate = settings.rate;
+    speechSynthesis.speak(u);
+    return;
+  }
+  // Start playback inside the tap so mobile browsers allow it.
+  previewAudio = new Audio(`/api/tts?voice=${encodeURIComponent(v.id)}&text=${encodeURIComponent(text)}`);
+  previewAudio.playbackRate = settings.rate;
+  previewAudio.play().catch(() => {});
+}
+
+function renderVoices() {
+  const list = $("voiceList");
+  list.innerHTML = "";
+  const groups = new Map();
+  for (const v of state.voices) {
+    if (!groups.has(v.provider)) groups.set(v.provider, []);
+    groups.get(v.provider).push(v);
+  }
+  const device = state.deviceVoices
+    .filter((v) => v.lang?.startsWith((navigator.language || "en").slice(0, 2)))
+    .map((v) => ({ id: `device:${v.voiceURI}`, name: v.name, desc: `${v.lang}${v.localService ? " · offline" : ""}`, native: v }));
+  if (device.length) groups.set("Built into this device (lower quality)", device);
+
+  if (!state.voices.length && !device.length) {
+    list.textContent = "No voices are available right now. Check your connection.";
+    return;
+  }
+  for (const [name, voices] of groups) {
+    const h = document.createElement("div");
+    h.className = "voice-group";
+    h.textContent = name;
+    list.append(h);
+    for (const v of voices) {
+      const row = document.createElement("div");
+      row.className = "voice";
+      row.setAttribute("role", "radio");
+      row.setAttribute("aria-checked", String(v.id === settings.voice));
+      row.tabIndex = 0;
+      row.innerHTML = `<span class="v-main"><span class="v-name"></span><span class="v-desc"></span></span>`;
+      row.querySelector(".v-name").textContent = v.name;
+      row.querySelector(".v-desc").textContent = v.desc;
+      const pv = document.createElement("button");
+      pv.type = "button";
+      pv.className = "v-preview";
+      pv.setAttribute("aria-label", `Preview ${v.name}`);
+      pv.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>`;
+      pv.addEventListener("click", (e) => { e.stopPropagation(); previewVoice(v); });
+      row.append(pv);
+      const choose = () => { setVoice(v.id); previewVoice(v); };
+      row.addEventListener("click", choose);
+      row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(); } });
+      list.append(row);
+    }
+  }
+}
+
+async function loadVoices() {
+  try {
+    const res = await fetch("/api/voices");
+    const data = await res.json();
+    state.voices = data.voices || [];
+    const known = state.voices.some((v) => v.id === settings.voice) || isDevice(settings.voice);
+    if (!known) {
+      settings.voice = data.default || (state.deviceVoices.length ? `device:${bestDeviceVoice().voiceURI}` : null);
+      saveSettings();
+    }
+  } catch {
+    if (!settings.voice && state.deviceVoices.length) settings.voice = `device:${bestDeviceVoice().voiceURI}`;
+  }
+  renderVoices();
+}
+
+// ---------- start up ----------
+function initBookmarklet() {
+  $("bookmarklet").href = `javascript:location.href='${location.origin}/?url='+encodeURIComponent(location.href)`;
+  $("bookmarklet").addEventListener("click", (e) => e.preventDefault());
+}
+
+async function handleIncoming() {
+  const q = new URLSearchParams(location.search);
+  const incoming = q.get("url") || q.get("text");
+  if (!incoming) return false;
+  history.replaceState(null, "", "/");
+  $("input").value = incoming;
+  const doc = await loadInput(incoming, q.get("title"));
+  if (doc) {
+    $("input").value = "";
+    openDoc(doc, loadDocs().find((d) => d.id === doc.id)?.pos || 0);
+  }
+  return true;
+}
+
+setRate(settings.rate);
+initBookmarklet();
+renderRecent();
+loadVoices();
+if (location.hash === "#read") history.replaceState(null, "", location.pathname + location.search);
+handleIncoming();
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}

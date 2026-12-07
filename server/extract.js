@@ -1,0 +1,210 @@
+// Fetch a web page and pull out the readable article text.
+import { parseHTML } from "linkedom";
+import { Readability } from "@mozilla/readability";
+import dns from "node:dns/promises";
+import net from "node:net";
+
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const MAX_BYTES = 8 * 1024 * 1024;
+
+export class ExtractError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split(".").map(Number);
+    return (
+      a === 10 || a === 127 || a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  const v = ip.toLowerCase();
+  if (v.startsWith("::ffff:")) return isPrivateIp(v.slice(7));
+  return v === "::1" || v === "::" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80");
+}
+
+// Stop people using the server to poke at internal networks.
+async function assertPublicHost(host) {
+  if (process.env.ALLOW_PRIVATE_URLS === "1") return;
+  const hostname = host.replace(/^\[|\]$/g, ""); // IPv6 literals come wrapped in []
+  const addrs = net.isIP(hostname)
+    ? [{ address: hostname }]
+    : await dns.lookup(hostname, { all: true }).catch(() => {
+        throw new ExtractError("Couldn't find that website. Check the link.");
+      });
+  if (addrs.some((a) => isPrivateIp(a.address))) {
+    throw new ExtractError("That address isn't allowed.");
+  }
+}
+
+async function fetchPage(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl.trim());
+  } catch {
+    throw new ExtractError("That doesn't look like a valid link.");
+  }
+  for (let hop = 0; hop < 5; hop++) {
+    if (!/^https?:$/.test(url.protocol)) throw new ExtractError("Only http and https links work.");
+    await assertPublicHost(url.hostname);
+    const res = await fetch(url, {
+      redirect: "manual",
+      headers: {
+        "user-agent": UA,
+        accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        "accept-language": "en-US,en;q=0.9",
+      },
+      signal: AbortSignal.timeout(15000),
+    }).catch((e) => {
+      throw new ExtractError(`Couldn't reach that site (${e.cause?.code || e.name}).`, 502);
+    });
+    if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+      url = new URL(res.headers.get("location"), url);
+      continue;
+    }
+    if (!res.ok) {
+      throw new ExtractError(
+        res.status === 403 || res.status === 401
+          ? "That site blocks automatic readers. Copy the article text and paste it instead."
+          : `The site answered with an error (${res.status}).`,
+        502
+      );
+    }
+    const type = res.headers.get("content-type") || "";
+    if (!/text\/html|xhtml|text\/plain/.test(type)) {
+      throw new ExtractError("That link isn't a web page (PDFs and files aren't supported yet). Paste the text instead.");
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_BYTES) throw new ExtractError("That page is too large.");
+    const charset = /charset=([^;]+)/i.exec(type)?.[1]?.trim() || "utf-8";
+    let html;
+    try {
+      html = new TextDecoder(charset).decode(buf);
+    } catch {
+      html = new TextDecoder("utf-8").decode(buf);
+    }
+    return { html, url: url.toString(), isText: type.includes("text/plain") };
+  }
+  throw new ExtractError("Too many redirects.");
+}
+
+const BLOCKS = "p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, dt, dd, td";
+
+// Things nobody wants read aloud. Removed before Readability runs, because Readability
+// strips the class names we'd need to recognise them afterwards.
+const JUNK = [
+  "script", "style", "noscript", "svg", "button", "form", "iframe",
+  "figure", "figcaption", ".thumbcaption", ".wp-caption-text", "[class*='caption']",
+  "sup.reference", "sup.noprint", ".mw-editsection", ".reflist", ".references", ".mw-references-wrap",
+  ".refbegin", ".navbox", ".navbox-styles", ".hatnote", ".shortdescription", ".mw-empty-elt", ".metadata",
+  ".infobox", ".sidebar", "table.ambox", ".printfooter", "[aria-hidden='true']", "[hidden]",
+].join(", ");
+
+// Section headings that mark the end of the article proper.
+const END_MATTER = /^(references|notes|footnotes|citations|sources|bibliography|see also|external links|further reading|related (articles|stories|reading)|read more|more from|recommended|comments?|share this( article)?|about the authors?)\b/i;
+
+function preClean(document) {
+  document.querySelectorAll(JUNK).forEach((n) => n.remove());
+  // Readability drops headings whose own or wrapper's class looks unimportant (e.g. Wikipedia's "mw-heading").
+  document.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((h) => {
+    h.removeAttribute("class");
+    if (h.parentNode?.getAttribute?.("class")?.includes("heading")) h.parentNode.removeAttribute("class");
+  });
+}
+
+// Turn Readability's article HTML into a list of paragraphs to speak.
+export function htmlToParagraphs(html) {
+  const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
+  preClean(document);
+  const out = [];
+  const seen = new Set();
+  for (const el of document.querySelectorAll(BLOCKS)) {
+    // Skip containers whose text is covered by a nested block (e.g. li > p).
+    if (el.querySelector(BLOCKS)) continue;
+    const text = cleanText(el.textContent);
+    if (!text || text.length < 2) continue;
+    const isHeading = /^H[1-6]$/.test(el.tagName);
+    const key = text.slice(0, 200);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isHeading && out.length >= 3 && END_MATTER.test(text)) break;
+    if (/^[↑^]\s/.test(text)) continue; // stray footnote back-links
+    out.push({ text, heading: isHeading });
+  }
+  // "Last updated: ..." / "Filed under ..." near the end usually means the article is over
+  // and what follows is promos or related links.
+  const endAt = out.findIndex((p, i) => i > out.length * 0.6 && /^(last (updated|modified)|filed (under|in)|tags?:|categories:|posted in)\b/i.test(p.text));
+  if (endAt > 0) out.length = endAt;
+  if (!out.length) {
+    const text = cleanText(document.body.textContent);
+    if (text) splitPlainText(text).forEach((t) => out.push({ text: t, heading: false }));
+  }
+  return out;
+}
+
+export function cleanText(s) {
+  return (s || "")
+    .replace(/\s+/g, " ")
+    // Footnote markers and Wikipedia-style editorial notes: [12], [a], [citation needed], [when?] ...
+    .replace(/\s?\[(\d{1,3}|[a-z]|nb \d+|note \d+|edit|citation needed|better source needed|independent source needed|clarification needed|verification needed|failed verification|page needed|dubious[^\]]{0,30}|unreliable source\??|when\?|who\?|which\?|according to whom\?|by whom\?|update)\]/gi, "")
+    .trim();
+}
+
+export function splitPlainText(text) {
+  return text
+    .replace(/\r/g, "")
+    .split(/\n\s*\n|\n(?=\s*[-*•\d]+[.)]?\s)/)
+    .map((p) => p.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+// "Why Cats Nap | The Daily Paw" -> "Why Cats Nap"
+function tidyTitle(title, h1, siteName) {
+  if (h1 && h1.length > 3 && title.startsWith(h1)) return h1;
+  if (siteName) {
+    const esc = siteName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const stripped = title.replace(new RegExp(`\\s+[|\\-–—·:]\\s+${esc}$`, "i"), "");
+    if (stripped) return stripped;
+  }
+  return title;
+}
+
+export async function extractArticle(rawUrl) {
+  const page = await fetchPage(rawUrl);
+  if (page.isText) {
+    return { title: page.url, byline: null, siteName: null, url: page.url, paragraphs: splitPlainText(page.html).map((text) => ({ text, heading: false })) };
+  }
+  const { document } = parseHTML(page.html);
+  const h1 = cleanText(document.querySelector("h1")?.textContent);
+  const ogSite = cleanText(document.querySelector('meta[property="og:site_name"]')?.getAttribute("content"));
+  preClean(document);
+  const article = new Readability(document, { charThreshold: 200 }).parse();
+  if (!article || !article.content) {
+    throw new ExtractError("Couldn't find an article on that page. Try pasting the text instead.", 422);
+  }
+  const paragraphs = htmlToParagraphs(article.content);
+  if (!paragraphs.length) {
+    throw new ExtractError("Couldn't find any readable text on that page. It may be behind a paywall or need JavaScript. Paste the text instead.", 422);
+  }
+  // Readability usually leaves the headline out of content.
+  const host = new URL(page.url).hostname.replace(/^(www|en|m)\./, "");
+  const siteName = ogSite || cleanText(article.siteName) || host;
+  const title = tidyTitle(cleanText(article.title), h1, siteName) || host;
+  if (paragraphs[0]?.text !== title) paragraphs.unshift({ text: title, heading: true });
+  return {
+    title,
+    byline: cleanText(article.byline) || null,
+    siteName,
+    url: page.url,
+    paragraphs,
+  };
+}

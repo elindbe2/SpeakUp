@@ -23,6 +23,12 @@ const settings = Object.assign(
   store.get("settings", {})
 );
 const saveSettings = () => store.set("settings", settings);
+// Earlier versions defaulted to Microsoft's "Multilingual" voices, which sometimes switch
+// language mid-article. Move people to the same voice's English-only version.
+if (/^edge:en-US-(Ava|Andrew|Emma|Brian)MultilingualNeural$/.test(settings.voice || "")) {
+  settings.voice = settings.voice.replace("MultilingualNeural", "Neural");
+  saveSettings();
+}
 
 function hash(str) {
   let h = 0x811c9dc5;

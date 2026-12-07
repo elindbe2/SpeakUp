@@ -7,12 +7,14 @@ import { Worker } from "node:worker_threads";
 const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
 const edgeAgent = proxy ? new HttpsProxyAgent(proxy) : undefined;
 
-// Hand-picked Edge neural voices. The "Multilingual" ones are the newest and most natural.
+// Hand-picked Edge neural voices. These are all single-language voices on purpose: the
+// "Multilingual" variants guess the language of every chunk and sometimes read a short
+// English heading in French. (Microsoft's free endpoint rejects the <lang> tag that would pin it.)
 const EDGE_VOICES = [
-  ["en-US-AvaMultilingualNeural", "Ava", "US · female · warm (recommended)"],
-  ["en-US-AndrewMultilingualNeural", "Andrew", "US · male · warm (recommended)"],
-  ["en-US-EmmaMultilingualNeural", "Emma", "US · female · bright"],
-  ["en-US-BrianMultilingualNeural", "Brian", "US · male · casual"],
+  ["en-US-AvaNeural", "Ava", "US · female · warm (recommended)"],
+  ["en-US-AndrewNeural", "Andrew", "US · male · warm (recommended)"],
+  ["en-US-EmmaNeural", "Emma", "US · female · bright"],
+  ["en-US-BrianNeural", "Brian", "US · male · casual"],
   ["en-US-AriaNeural", "Aria", "US · female · newsy"],
   ["en-US-GuyNeural", "Guy", "US · male · newsy"],
   ["en-US-JennyNeural", "Jenny", "US · female · friendly"],
@@ -22,15 +24,14 @@ const EDGE_VOICES = [
   ["en-GB-RyanNeural", "Ryan", "UK · male"],
   ["en-GB-LibbyNeural", "Libby", "UK · female · young"],
   ["en-AU-NatashaNeural", "Natasha", "Australia · female"],
-  ["en-AU-WilliamNeural", "William", "Australia · male"],
   ["en-IE-ConnorNeural", "Connor", "Ireland · male"],
   ["en-IN-NeerjaNeural", "Neerja", "India · female"],
   ["en-CA-LiamNeural", "Liam", "Canada · male"],
-  ["fr-FR-VivienneMultilingualNeural", "Vivienne", "French · female"],
-  ["de-DE-SeraphinaMultilingualNeural", "Seraphina", "German · female"],
+  ["fr-FR-YvetteNeural", "Yvette", "French · female"],
+  ["de-DE-TanjaNeural", "Tanja", "German · female"],
   ["es-ES-ElviraNeural", "Elvira", "Spanish · female"],
-  ["it-IT-GiuseppeMultilingualNeural", "Giuseppe", "Italian · male"],
-  ["pt-BR-ThalitaMultilingualNeural", "Thalita", "Portuguese · female"],
+  ["it-IT-DiegoNeural", "Diego", "Italian · male"],
+  ["pt-BR-FranciscaNeural", "Francisca", "Portuguese · female"],
 ].map(([id, name, desc]) => ({ id: `edge:${id}`, name, desc, provider: "Microsoft neural (free)" }));
 
 const OPENAI_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"].map(
@@ -311,7 +312,8 @@ function evict() {
 
 function parseVoice(voiceId) {
   const [provider, ...rest] = String(voiceId || "").split(":");
-  const voice = rest.join(":");
+  let voice = rest.join(":");
+  if (provider === "edge") voice = voice.replace(/^(en-US-(?:Ava|Andrew|Emma|Brian))MultilingualNeural$/, "$1Neural");
   const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
   if (!PROVIDERS[provider] || !voice) throw bad("Unknown voice");
   if (provider === "openai" && !process.env.OPENAI_API_KEY) throw bad("OpenAI is not set up");

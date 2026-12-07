@@ -97,6 +97,9 @@ textarea:focus { outline: none; border-color: var(--accent); }
 .article p { margin: 0 0 1em; }
 .article h2.para { font: 700 26px/1.25 system-ui, sans-serif; margin: 0.4em 0 0.6em; letter-spacing: -0.01em; }
 .article h3.para { font: 700 21px/1.3 system-ui, sans-serif; margin: 1.2em 0 0.4em; }
+.article .figure { margin: 1.4em 0; text-align: center; }
+.article .figure img { max-width: 100%; height: auto; border-radius: 10px; background: var(--border); }
+.article .figure figcaption { font: 14px/1.4 system-ui, sans-serif; color: var(--muted); margin-top: 6px; text-align: left; }
 .chunk { cursor: pointer; border-radius: 4px; transition: background-color 0.2s; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .chunk.done { color: var(--muted); }
 .chunk.current { background: var(--hl); color: var(--hl-ink); box-shadow: 0 0 0 3px var(--hl); }

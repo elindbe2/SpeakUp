@@ -97,6 +97,7 @@ function speakable(text, heading) {
 function buildChunks(paragraphs) {
   const chunks = [];
   paragraphs.forEach((p, pi) => {
+    if (p.image) return; // images are shown, not spoken
     let buf = "";
     const flush = () => {
       if (buf.trim()) chunks.push({ pi, text: buf, heading: p.heading });
@@ -210,6 +211,7 @@ function renderArticle() {
   const body = $("articleBody");
   body.innerHTML = "";
   const paraEls = doc.paragraphs.map((p, pi) => {
+    if (p.image) return renderImage(p);
     const el = document.createElement(p.heading ? (pi === 0 ? "h2" : "h3") : "p");
     el.className = "para";
     return el;
@@ -225,9 +227,36 @@ function renderArticle() {
   });
   // Paragraphs with nothing speakable still show, just not clickable.
   doc.paragraphs.forEach((p, pi) => {
-    if (!paraEls[pi].childNodes.length) paraEls[pi].textContent = p.text;
+    if (!p.image && !paraEls[pi].childNodes.length) paraEls[pi].textContent = p.text;
   });
   body.append(...paraEls);
+}
+
+function renderImage(p) {
+  const fig = document.createElement("figure");
+  fig.className = "para figure";
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer"; // some sites refuse images linked from elsewhere
+  img.alt = p.alt || "";
+  if (p.width && p.height) {
+    img.width = p.width;
+    img.height = p.height;
+  }
+  if (p.srcset) {
+    img.srcset = p.srcset;
+    img.sizes = "(max-width: 720px) 100vw, 688px";
+  }
+  img.src = p.image;
+  img.addEventListener("error", () => fig.remove()); // broken or blocked: just leave it out
+  fig.append(img);
+  if (p.caption) {
+    const cap = document.createElement("figcaption");
+    cap.textContent = p.caption;
+    fig.append(cap);
+  }
+  return fig;
 }
 
 $("articleBody").addEventListener("click", (e) => {

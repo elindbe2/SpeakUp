@@ -100,20 +100,59 @@ async function fetchPage(rawUrl) {
 const BLOCKS = "p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, dt, dd, td";
 
 // Things nobody wants read aloud. Removed before Readability runs, because Readability
-// strips the class names we'd need to recognise them afterwards.
+// strips the class names we'd need to recognise them afterwards. (noscript is kept until
+// after Readability, which uses it to recover lazy-loaded images.)
 const JUNK = [
-  "script", "style", "noscript", "svg", "button", "form", "iframe",
-  "figure", "figcaption", ".thumbcaption", ".wp-caption-text", "[class*='caption']",
+  "script", "style", "svg", "button", "form", "iframe",
   "sup.reference", "sup.noprint", ".mw-editsection", ".reflist", ".references", ".mw-references-wrap",
   ".refbegin", ".navbox", ".navbox-styles", ".hatnote", ".shortdescription", ".mw-empty-elt", ".metadata",
-  ".infobox", ".sidebar", "table.ambox", ".printfooter", "[aria-hidden='true']", "[hidden]",
+  ".infobox", ".sidebar", "table.ambox", ".printfooter", ".noprint", ".side-box", ".haudio",
+  "[aria-hidden='true']", "[hidden]",
 ].join(", ");
+// Caption text: shown under its image, never read aloud.
+const CAPTIONS = "figcaption, .wp-caption-text, .thumbcaption, .gallery-caption, .caption, .image-caption";
 
 // Section headings that mark the end of the article proper.
 const END_MATTER = /^(references|notes|footnotes|citations|sources|bibliography|see also|external links|further reading|related (articles|stories|reading)|read more|more from|recommended|comments?|share this( article)?|about the authors?)\b/i;
 
-function preClean(document) {
+const absUrl = (u, base) => {
+  try {
+    return u ? new URL(u.trim(), base).href : "";
+  } catch {
+    return "";
+  }
+};
+
+// Find the real image behind lazy-loading tricks and remember it (plus its caption) on the
+// <img> itself, in attributes Readability leaves alone.
+function tagImages(document, base) {
+  for (const img of document.querySelectorAll("img")) {
+    if (img.hasAttribute("data-su-src")) continue;
+    const lazy = img.getAttribute("data-lazy-src") || img.getAttribute("data-src") || img.getAttribute("data-original");
+    const src = img.getAttribute("src") || "";
+    const real = lazy || (src.startsWith("data:") ? "" : src);
+    if (!real) continue;
+    img.setAttribute("data-su-src", absUrl(real, base));
+    const srcset = img.getAttribute("data-lazy-srcset") || img.getAttribute("data-srcset") || img.getAttribute("srcset") || "";
+    if (srcset && !srcset.startsWith("data:")) {
+      const abs = srcset
+        .split(",")
+        .map((c) => c.trim().split(/\s+/))
+        .filter(([u]) => u)
+        .map(([u, d]) => `${absUrl(u, base)}${d ? ` ${d}` : ""}`)
+        .join(", ");
+      img.setAttribute("data-su-srcset", abs);
+    }
+    const holder = img.closest("figure, .wp-caption, .thumb, .image, [class*='caption']");
+    const cap = holder?.querySelector(CAPTIONS);
+    if (cap) img.setAttribute("data-su-caption", cleanText(cap.textContent).slice(0, 500));
+  }
+}
+
+function preClean(document, base) {
   document.querySelectorAll(JUNK).forEach((n) => n.remove());
+  tagImages(document, base);
+  document.querySelectorAll(CAPTIONS).forEach((n) => n.remove());
   // Readability drops headings whose own or wrapper's class looks unimportant (e.g. Wikipedia's "mw-heading").
   document.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((h) => {
     h.removeAttribute("class");
@@ -121,13 +160,40 @@ function preClean(document) {
   });
 }
 
-// Turn Readability's article HTML into a list of paragraphs to speak.
-export function htmlToParagraphs(html) {
+// Icons, tracking pixels and banner ads aren't worth showing.
+function worthShowing(img) {
+  const w = Number(img.getAttribute("width")) || 0;
+  const h = Number(img.getAttribute("height")) || 0;
+  if ((w && w < 80) || (h && h < 60)) return false;
+  if (w && h && (w / h > 5 || h / w > 5)) return false;
+  return true;
+}
+
+// Turn Readability's article HTML into the list of paragraphs (and images) to show and speak.
+export function htmlToParagraphs(html, base = "https://example.invalid/") {
   const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
-  preClean(document);
+  preClean(document, base);
+  document.querySelectorAll("noscript").forEach((n) => n.remove());
   const out = [];
   const seen = new Set();
-  for (const el of document.querySelectorAll(BLOCKS)) {
+  let textCount = 0;
+  for (const el of document.querySelectorAll(`${BLOCKS}, img`)) {
+    if (el.tagName === "IMG") {
+      const src = el.getAttribute("data-su-src") || absUrl(el.getAttribute("src"), base);
+      if (!src || src.startsWith("data:") || seen.has(src) || !worthShowing(el)) continue;
+      seen.add(src);
+      const item = { image: src };
+      const srcset = el.getAttribute("data-su-srcset");
+      if (srcset) item.srcset = srcset;
+      const alt = cleanText(el.getAttribute("alt"));
+      if (alt) item.alt = alt.slice(0, 300);
+      const caption = el.getAttribute("data-su-caption");
+      if (caption) item.caption = caption;
+      const w = Number(el.getAttribute("width")), h = Number(el.getAttribute("height"));
+      if (w > 0 && h > 0) Object.assign(item, { width: w, height: h });
+      out.push(item);
+      continue;
+    }
     // Skip containers whose text is covered by a nested block (e.g. li > p).
     if (el.querySelector(BLOCKS)) continue;
     const text = cleanText(el.textContent);
@@ -136,15 +202,19 @@ export function htmlToParagraphs(html) {
     const key = text.slice(0, 200);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (isHeading && out.length >= 3 && END_MATTER.test(text)) break;
+    if (isHeading && textCount >= 3 && END_MATTER.test(text)) break;
     if (/^[↑^]\s/.test(text)) continue; // stray footnote back-links
     out.push({ text, heading: isHeading });
+    textCount++;
   }
   // "Last updated: ..." / "Filed under ..." near the end usually means the article is over
   // and what follows is promos or related links.
-  const endAt = out.findIndex((p, i) => i > out.length * 0.6 && /^(last (updated|modified)|filed (under|in)|tags?:|categories:|posted in)\b/i.test(p.text));
+  const endAt = out.findIndex((p, i) => i > out.length * 0.6 && p.text && /^(last (updated|modified)|filed (under|in)|tags?:|categories:|posted in)\b/i.test(p.text));
   if (endAt > 0) out.length = endAt;
-  if (!out.length) {
+  // Drop trailing images (usually author photos and ads after the last paragraph).
+  while (out.length && out[out.length - 1].image) out.pop();
+  if (!out.some((p) => p.text)) {
+    out.length = 0;
     const text = cleanText(document.body.textContent);
     if (text) splitPlainText(text).forEach((t) => out.push({ text: t, heading: false }));
   }
@@ -186,13 +256,13 @@ export async function extractArticle(rawUrl) {
   const { document } = parseHTML(page.html);
   const h1 = cleanText(document.querySelector("h1")?.textContent);
   const ogSite = cleanText(document.querySelector('meta[property="og:site_name"]')?.getAttribute("content"));
-  preClean(document);
+  preClean(document, page.url);
   const article = new Readability(document, { charThreshold: 200 }).parse();
   if (!article || !article.content) {
     throw new ExtractError("Couldn't find an article on that page. Try pasting the text instead.", 422);
   }
-  const paragraphs = htmlToParagraphs(article.content);
-  if (!paragraphs.length) {
+  const paragraphs = htmlToParagraphs(article.content, page.url);
+  if (!paragraphs.some((p) => p.text)) {
     throw new ExtractError("Couldn't find any readable text on that page. It may be behind a paywall or need JavaScript. Paste the text instead.", 422);
   }
   // Readability usually leaves the headline out of content.

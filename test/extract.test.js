@@ -83,3 +83,23 @@ test("nested blocks are not read twice", () => {
   const p = htmlToParagraphs("<blockquote><p>Quoted line.</p></blockquote><ul><li>One</li><li><p>Two</p></li></ul>");
   assert.deepEqual(p.map((x) => x.text), ["Quoted line.", "One", "Two"]);
 });
+
+test("images are kept for display, captions are not read, ads and pixels are dropped", () => {
+  const html = `
+    <p>Intro paragraph.</p>
+    <p><img src="data:image/svg+xml,x" data-lazy-src="/img/photo.jpg" width="640" height="480" alt="A photo"></p>
+    <noscript><img src="/img/photo.jpg"></noscript>
+    <figure><img src="//cdn.example.com/chart.png" srcset="//cdn.example.com/chart.png 1x, //cdn.example.com/chart@2x.png 2x" width="500" height="300">
+      <figcaption>Figure 1: a chart</figcaption></figure>
+    <p><a href="https://ads.example"><img src="https://ads.example/banner.gif" width="728" height="90"></a></p>
+    <p><img src="https://track.example/pixel.gif" width="1" height="1"></p>
+    <p><img src="/icon.png" width="20" height="20"></p>
+    <p>Closing paragraph.</p>`;
+  const out = htmlToParagraphs(html, "https://site.example/post/");
+  const imgs = out.filter((p) => p.image);
+  assert.deepEqual(imgs.map((i) => i.image), ["https://site.example/img/photo.jpg", "https://cdn.example.com/chart.png"]);
+  assert.equal(imgs[0].alt, "A photo");
+  assert.equal(imgs[1].caption, "Figure 1: a chart");
+  assert.match(imgs[1].srcset, /^https:\/\/cdn\.example\.com\/chart\.png 1x, https:\/\/cdn\.example\.com\/chart@2x\.png 2x$/);
+  assert.deepEqual(out.filter((p) => p.text).map((p) => p.text), ["Intro paragraph.", "Closing paragraph."]);
+});

@@ -157,3 +157,10 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 32px; }
 .speed-presets button.active { border-color: var(--accent); color: var(--accent); }
 .check { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
 .check input { width: 20px; height: 20px; accent-color: var(--accent); }
+
+.top-actions { display: flex; gap: 4px; }
+.toc { display: flex; flex-direction: column; }
+.toc-item { text-align: left; background: none; border: 0; border-bottom: 1px solid var(--border); padding: 12px 4px; font-size: 16px; }
+.toc-item.active { color: var(--accent); font-weight: 700; }
+body.dragging #inputForm textarea { border-color: var(--accent); border-style: dashed; background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+#fileBtn { padding: 0 14px; }

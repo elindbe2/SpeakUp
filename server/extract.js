@@ -170,14 +170,17 @@ function worthShowing(img) {
 }
 
 // Turn Readability's article HTML into the list of paragraphs (and images) to show and speak.
-export function htmlToParagraphs(html, base = "https://example.invalid/") {
+// Book mode (EPUB chapters): no images, also read leaf <div>s (common in converted books),
+// and skip the web-article heuristics that look for where an article "ends".
+export function htmlToParagraphs(html, base = "https://example.invalid/", { book = false } = {}) {
   const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
   preClean(document, base);
   document.querySelectorAll("noscript").forEach((n) => n.remove());
   const out = [];
   const seen = new Set();
   let textCount = 0;
-  for (const el of document.querySelectorAll(`${BLOCKS}, img`)) {
+  const blocks = book ? `${BLOCKS}, div` : BLOCKS;
+  for (const el of document.querySelectorAll(book ? blocks : `${BLOCKS}, img`)) {
     if (el.tagName === "IMG") {
       const src = el.getAttribute("data-su-src") || absUrl(el.getAttribute("src"), base);
       if (!src || src.startsWith("data:") || seen.has(src) || !worthShowing(el)) continue;
@@ -195,20 +198,21 @@ export function htmlToParagraphs(html, base = "https://example.invalid/") {
       continue;
     }
     // Skip containers whose text is covered by a nested block (e.g. li > p).
-    if (el.querySelector(BLOCKS)) continue;
+    if (el.querySelector(blocks)) continue;
     const text = cleanText(el.textContent);
     if (!text || text.length < 2) continue;
     const isHeading = /^H[1-6]$/.test(el.tagName);
     const key = text.slice(0, 200);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (isHeading && textCount >= 3 && END_MATTER.test(text)) break;
+    if (!book && isHeading && textCount >= 3 && END_MATTER.test(text)) break;
     if (/^[↑^]\s/.test(text)) continue; // stray footnote back-links
     out.push({ text, heading: isHeading });
     textCount++;
   }
   // "Last updated: ..." / "Filed under ..." near the end usually means the article is over
   // and what follows is promos or related links.
+  if (book) return out;
   const endAt = out.findIndex((p, i) => i > out.length * 0.6 && p.text && /^(last (updated|modified)|filed (under|in)|tags?:|categories:|posted in)\b/i.test(p.text));
   if (endAt > 0) out.length = endAt;
   // Drop trailing images (usually author photos and ads after the last paragraph).

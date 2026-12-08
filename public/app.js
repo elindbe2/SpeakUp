@@ -36,14 +36,53 @@ function hash(str) {
   return (h >>> 0).toString(36);
 }
 
+// The recent list and reading positions live in localStorage; the documents themselves
+// (a book can be megabytes) live in IndexedDB.
+const bodies = (() => {
+  const mem = new Map(); // fallback if IndexedDB isn't available (e.g. some private modes)
+  let dbp = null;
+  const open = () =>
+    (dbp ??= new Promise((resolve, reject) => {
+      const req = indexedDB.open("speakup", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("docs");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }));
+  const run = async (mode, fn) => {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const t = db.transaction("docs", mode);
+      const req = fn(t.objectStore("docs"));
+      t.oncomplete = () => resolve(req?.result);
+      t.onerror = () => reject(t.error);
+    });
+  };
+  const safe = (p, fallback) => p.catch(fallback);
+  return {
+    get: (id) => safe(run("readonly", (st) => st.get(id)), () => mem.get(id)).then((v) => v ?? mem.get(id)),
+    put: (id, v) => safe(run("readwrite", (st) => st.put(v, id)), () => mem.set(id, v)),
+    del: (id) => { mem.delete(id); return safe(run("readwrite", (st) => st.delete(id)), () => {}); },
+    clear: () => { mem.clear(); return safe(run("readwrite", (st) => st.clear()), () => {}); },
+  };
+})();
+
 function loadDocs() { return store.get("docs", []); }
 function saveDoc(doc) {
+  const { paragraphs, ...meta } = doc;
+  if (paragraphs) bodies.put(doc.id, paragraphs);
   let docs = loadDocs().filter((d) => d.id !== doc.id);
-  docs.unshift({ ...doc, savedAt: Date.now() });
+  docs.unshift({ ...meta, savedAt: Date.now() });
+  for (const old of docs.slice(25)) bodies.del(old.id);
   docs = docs.slice(0, 25);
-  // localStorage is small: drop the oldest documents until it fits.
-  while (docs.length && !store.set("docs", docs)) docs.pop();
+  store.set("docs", docs);
 }
+// Older versions kept whole documents in localStorage; move them to IndexedDB.
+(function migrateDocs() {
+  const docs = loadDocs();
+  if (!docs.some((d) => d.paragraphs)) return;
+  for (const d of docs) if (d.paragraphs) { bodies.put(d.id, d.paragraphs); delete d.paragraphs; }
+  store.set("docs", docs);
+})();
 function savePosition() {
   if (!state.doc) return;
   const docs = loadDocs();
@@ -143,6 +182,7 @@ const isDevice = (v) => String(v || "").startsWith("device:");
 // ---------- views ----------
 function showHome(push = true) {
   $("homeView").hidden = false;
+  $("contentsBtn").hidden = true;
   $("readerView").hidden = true;
   renderRecent();
   if (push && location.hash === "#read") history.back();
@@ -150,6 +190,7 @@ function showHome(push = true) {
 }
 function showReader(push = true) {
   $("homeView").hidden = true;
+  $("contentsBtn").hidden = (state.contents?.length || 0) < 2;
   $("readerView").hidden = false;
   player.hidden = false;
   if (push && location.hash !== "#read") history.pushState({ read: true }, "", "#read");
@@ -173,14 +214,15 @@ function renderRecent() {
     open.className = "open";
     open.innerHTML = `<span class="title"></span><span class="info"></span>`;
     open.querySelector(".title").textContent = d.title;
-    open.querySelector(".info").textContent = [d.siteName, pct ? `${pct}% listened` : "Not started"].filter(Boolean).join(" · ");
-    open.addEventListener("click", () => openDoc(d, d.pos || 0));
+    open.querySelector(".info").textContent = [d.kind === "book" ? `📖 ${d.byline || "Book"}` : d.siteName, pct ? `${pct}% listened` : "Not started"].filter(Boolean).join(" · ");
+    open.addEventListener("click", () => openSaved(d));
     const del = document.createElement("button");
     del.className = "icon-btn del";
     del.setAttribute("aria-label", `Remove ${d.title}`);
     del.textContent = "✕";
     del.addEventListener("click", () => {
       store.set("docs", loadDocs().filter((x) => x.id !== d.id));
+      bodies.del(d.id);
       renderRecent();
     });
     li.append(open, del);
@@ -189,24 +231,38 @@ function renderRecent() {
 }
 $("clearRecent").addEventListener("click", () => {
   store.set("docs", []);
+  bodies.clear();
   renderRecent();
 });
+
+async function openSaved(meta) {
+  const paragraphs = await bodies.get(meta.id);
+  if (!paragraphs) {
+    store.set("docs", loadDocs().filter((x) => x.id !== meta.id));
+    renderRecent();
+    $("formError").textContent = "That one isn't saved on this device any more. Open it again to listen.";
+    $("formError").hidden = false;
+    return;
+  }
+  openDoc({ ...meta, paragraphs }, meta.pos || 0);
+}
 
 function renderArticle() {
   const { doc, chunks } = state;
   const meta = $("articleMeta");
   meta.textContent = "";
+  const parts = [];
   if (doc.url) {
     const a = document.createElement("a");
     a.href = doc.url;
     a.target = "_blank";
     a.rel = "noopener";
     a.textContent = doc.siteName || new URL(doc.url).hostname;
-    meta.append(a);
+    parts.push(a);
   }
-  if (doc.byline) meta.append(` · ${doc.byline}`);
-  const mins = Math.max(1, Math.round(chunks.reduce((n, c) => n + c.spoken.length, 0) / CHARS_PER_SEC / 60));
-  meta.append(`${meta.textContent ? " · " : ""}${mins} min listen`);
+  if (doc.byline) parts.push(doc.byline);
+  parts.push(`${fmtDuration(chunks.reduce((n, c) => n + c.spoken.length, 0) / CHARS_PER_SEC / 60)} listen`);
+  parts.forEach((part, i) => meta.append(...(i ? [" · ", part] : [part])));
 
   const body = $("articleBody");
   body.innerHTML = "";
@@ -216,8 +272,11 @@ function renderArticle() {
     el.className = "para";
     return el;
   });
+  state.spans = [];
+  state.markedIdx = -1;
   chunks.forEach((c, i) => {
     const span = document.createElement("span");
+    state.spans.push(span);
     span.className = "chunk";
     span.dataset.i = i;
     span.textContent = c.text;
@@ -272,10 +331,15 @@ for (const ev of ["wheel", "touchmove"]) {
 }
 
 function markCurrent(scroll = true) {
-  const body = $("articleBody");
-  body.querySelectorAll(".chunk.current").forEach((el) => el.classList.remove("current"));
-  body.querySelectorAll(".chunk").forEach((el) => el.classList.toggle("done", Number(el.dataset.i) < state.idx));
-  const cur = body.querySelector(`.chunk[data-i="${state.idx}"]`);
+  const spans = state.spans;
+  if (!spans?.length) return;
+  // Books have thousands of sentences: only update the ones between the old and new position.
+  const prev = state.markedIdx ?? -1;
+  if (prev >= 0 && spans[prev]) spans[prev].classList.remove("current");
+  const [from, to] = prev < 0 ? [0, spans.length] : [Math.min(prev, state.idx), Math.max(prev, state.idx) + 1];
+  for (let i = from; i < to && i < spans.length; i++) spans[i].classList.toggle("done", i < state.idx);
+  state.markedIdx = state.idx;
+  const cur = spans[state.idx];
   if (!cur) return;
   cur.classList.add("current");
   if (scroll && settings.follow && !document.hidden && !$("readerView").hidden && Date.now() - state.lastUserScroll > 4000) {
@@ -345,10 +409,16 @@ function openDoc(doc, pos = 0) {
   clearAudioCache();
   state.doc = doc;
   state.chunks = buildChunks(doc.paragraphs);
+  // Characters left from each chunk to the end, for "time left" (cheap even for books).
+  state.charsLeft = new Array(state.chunks.length + 1).fill(0);
+  for (let i = state.chunks.length - 1; i >= 0; i--) state.charsLeft[i] = state.charsLeft[i + 1] + state.chunks[i].spoken.length;
+  // New book: start where the text starts (after cover, copyright...), if the book says.
+  if (!pos && doc.startAt) pos = Math.max(0, state.chunks.findIndex((c) => c.pi >= doc.startAt));
   state.idx = pos >= state.chunks.length - 1 ? 0 : Math.max(0, pos);
   doc.chunkCount = state.chunks.length;
   saveDoc({ ...doc, pos: state.idx });
   renderArticle();
+  renderContents();
   showReader();
   window.scrollTo(0, 0);
   markCurrent(state.idx > 0);
@@ -364,9 +434,8 @@ $("inputForm").addEventListener("submit", async (e) => {
   const doc = await loadInput($("input").value);
   if (!doc) return;
   $("input").value = "";
-  openDoc(doc, loadDocs().find((d) => d.id === doc.id)?.pos || 0);
   // Start reading straight away: the tap counts as permission to play.
-  play();
+  openAndPlay(doc);
 });
 
 $("pasteBtn").addEventListener("click", async () => {
@@ -675,6 +744,13 @@ function speakDevice(i, token) {
 }
 
 // ---------- progress ----------
+function fmtDuration(mins) {
+  mins = Math.max(1, Math.round(mins));
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return m && h < 10 ? `${h} h ${m} min` : `${h} h`;
+}
+
 function updateProgress(forceFrac) {
   const n = state.chunks.length || 1;
   let frac;
@@ -690,9 +766,9 @@ function updateProgress(forceFrac) {
   }
   $("progressFill").style.width = `${(frac * 100).toFixed(2)}%`;
   $("progressBar").setAttribute("aria-valuenow", Math.round(frac * 100));
-  const remainingChars = state.chunks.slice(state.idx).reduce((s, c) => s + c.spoken.length, 0);
+  const remainingChars = state.charsLeft?.[state.idx] ?? 0;
   const mins = Math.round(remainingChars / CHARS_PER_SEC / settings.rate / 60);
-  $("timeLeft").textContent = forceFrac === 1 ? "Done" : mins < 1 ? "<1 min left" : `${mins} min left`;
+  $("timeLeft").textContent = forceFrac === 1 ? "Done" : mins < 1 ? "<1 min left" : `${fmtDuration(mins)} left`;
 }
 
 function seekFromPointer(e) {
@@ -905,6 +981,111 @@ async function loadVoices() {
   }
   renderVoices();
 }
+
+// ---------- files: EPUB books and text files ----------
+async function loadFile(file) {
+  const err = $("formError");
+  err.hidden = true;
+  const name = file.name || "";
+  const isEpub = /\.epub$/i.test(name) || file.type === "application/epub+zip";
+  const isText = /\.(txt|text|md)$/i.test(name) || file.type.startsWith("text/plain");
+  if (!isEpub && !isText) {
+    err.textContent = "SpeakUp can open EPUB books and .txt files. (PDF isn't supported yet.)";
+    err.hidden = false;
+    return;
+  }
+  if (isText) {
+    const text = await file.text();
+    const doc = await loadInput(text, name.replace(/\.[^.]+$/, ""));
+    if (doc) openAndPlay({ ...doc, siteName: "Text file" });
+    return;
+  }
+  const btn = $("goBtn");
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = "Opening book…";
+  try {
+    const res = await fetch("/api/epub", { method: "POST", headers: { "content-type": "application/epub+zip" }, body: file });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Couldn't open that book.");
+    const id = hash(`${data.title}|${data.byline}|${data.paragraphs.length}|${data.paragraphs[1]?.text || ""}`);
+    openAndPlay({ id, ...data });
+  } catch (e) {
+    err.textContent = e.message === "Failed to fetch" ? "No connection. Check your internet and try again." : e.message;
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = label;
+  }
+}
+
+function openAndPlay(doc) {
+  openDoc(doc, loadDocs().find((d) => d.id === doc.id)?.pos || 0);
+  play();
+}
+
+$("fileBtn").addEventListener("click", () => {
+  unlockAudio();
+  $("fileInput").click();
+});
+$("fileInput").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (file) loadFile(file);
+});
+// Drag a file anywhere onto the home screen (desktop).
+document.addEventListener("dragover", (e) => {
+  if ($("homeView").hidden || !e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  document.body.classList.add("dragging");
+});
+document.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) document.body.classList.remove("dragging");
+});
+document.addEventListener("drop", (e) => {
+  document.body.classList.remove("dragging");
+  const file = e.dataTransfer?.files?.[0];
+  if (!file || $("homeView").hidden) return;
+  e.preventDefault();
+  unlockAudio();
+  loadFile(file);
+});
+
+// ---------- contents (chapters / headings) ----------
+function renderContents() {
+  const list = $("contentsList");
+  list.innerHTML = "";
+  const items = [];
+  state.doc.paragraphs.forEach((p, pi) => {
+    if (!p.heading || pi === 0) return;
+    const ci = state.chunks.findIndex((c) => c.pi >= pi);
+    if (ci >= 0) items.push({ text: p.text, ci });
+  });
+  $("contentsBtn").hidden = items.length < 2;
+  state.contents = items;
+  for (const it of items) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "toc-item";
+    b.textContent = it.text;
+    b.addEventListener("click", () => {
+      $("contents").close();
+      state.lastUserScroll = 0;
+      jumpTo(it.ci, true);
+    });
+    list.append(b);
+  }
+}
+$("contentsBtn").addEventListener("click", () => {
+  // Highlight the section being read and scroll it into view.
+  const items = state.contents || [];
+  let cur = -1;
+  items.forEach((it, i) => { if (it.ci <= state.idx) cur = i; });
+  [...$("contentsList").children].forEach((el, i) => el.classList.toggle("active", i === cur));
+  $("contents").showModal();
+  $("contentsList").children[cur]?.scrollIntoView({ block: "center" });
+});
+$("contents").addEventListener("click", (e) => { if (e.target === $("contents")) $("contents").close(); });
 
 // ---------- start up ----------
 function initBookmarklet() {

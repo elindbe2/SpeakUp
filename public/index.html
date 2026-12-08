@@ -20,23 +20,33 @@
       <img src="/icon.svg" alt="" width="28" height="28" />
       <span>SpeakUp</span>
     </button>
+    <span class="top-actions">
+    <button class="icon-btn" id="contentsBtn" aria-label="Contents" aria-haspopup="dialog" hidden>
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M3 6h2v2H3zm4 0h14v2H7zm-4 5h2v2H3zm4 0h14v2H7zm-4 5h2v2H3zm4 0h14v2H7z"/></svg>
+    </button>
     <button class="icon-btn" id="settingsBtn" aria-label="Voice and settings" aria-haspopup="dialog">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Zm7.43-2.53c.04-.32.07-.64.07-.97s-.03-.66-.07-1l2.11-1.63a.5.5 0 0 0 .12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a7.3 7.3 0 0 0-1.69-.98l-.38-2.65A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.42l-.38 2.65c-.61.25-1.17.58-1.69.98l-2.49-1a.5.5 0 0 0-.61.22l-2 3.46a.49.49 0 0 0 .12.64L4.57 11c-.04.34-.07.67-.07 1s.03.65.07.97l-2.11 1.66a.49.49 0 0 0-.12.64l2 3.46c.12.22.39.3.61.22l2.49-1.01c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.43.49.43h4c.25 0 .46-.19.49-.43l.38-2.65a7.3 7.3 0 0 0 1.69-.98l2.49 1.01c.22.08.49 0 .61-.22l2-3.46a.5.5 0 0 0-.12-.64l-2.11-1.66Z"/></svg>
     </button>
+    </span>
   </header>
 
   <main id="homeView" class="view">
     <section class="hero">
       <h1>Listen to anything.</h1>
-      <p class="sub">Paste a link to an article, or the text itself. It keeps reading with your screen locked.</p>
+      <p class="sub">Paste a link to an article or the text itself, or open an EPUB book. It keeps reading with your screen locked.</p>
       <form id="inputForm" autocomplete="off">
         <label for="input" class="sr-only">Link or text</label>
         <textarea id="input" rows="5" placeholder="https://… or paste text here" spellcheck="false"></textarea>
         <div class="row">
           <button type="button" class="btn ghost" id="pasteBtn">Paste</button>
+          <button type="button" class="btn ghost" id="fileBtn" aria-label="Open an EPUB or text file">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M18 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm0 18H6V4h2v8l2.5-1.5L13 12V4h5v16Z"/></svg>
+            Book
+          </button>
+          <input type="file" id="fileInput" accept=".epub,application/epub+zip,.txt,text/plain" hidden />
           <button type="submit" class="btn primary" id="goBtn">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
-            Read it to me
+            Listen
           </button>
         </div>
         <p id="formError" class="error" role="alert" hidden></p>
@@ -91,6 +101,16 @@
     </div>
     <p id="playerError" class="player-error" role="alert" hidden></p>
   </div>
+
+  <dialog id="contents" class="sheet">
+    <form method="dialog" class="sheet-inner">
+      <div class="sheet-head">
+        <h2>Contents</h2>
+        <button class="link-btn" value="close">Done</button>
+      </div>
+      <div id="contentsList" class="toc"></div>
+    </form>
+  </dialog>
 
   <dialog id="settings" class="sheet">
     <form method="dialog" class="sheet-inner">

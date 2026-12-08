@@ -2,13 +2,14 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractArticle, ExtractError } from "./extract.js";
+import { parseEpub } from "./epub.js";
 import { listVoices, defaultVoice, getJob, loadKokoro } from "./tts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1); // behind Render/Fly/etc., so rate limiting sees real client IPs
-app.use(express.json({ limit: "64kb" }));
+app.use("/api/tts", express.json({ limit: "64kb" }));
 
 // Very small per-IP rate limiter, enough to stop one client hammering the TTS provider.
 const hits = new Map();
@@ -45,6 +46,23 @@ app.get("/api/extract", rateLimit(30, 60_000), async (req, res) => {
     res.status(500).json({ error: "Something went wrong reading that page. Try pasting the text instead." });
   }
 });
+
+// Upload an EPUB as the raw request body.
+app.post(
+  "/api/epub",
+  rateLimit(20, 60_000),
+  express.raw({ type: () => true, limit: "60mb" }),
+  (req, res) => {
+    try {
+      if (!req.body?.length) return res.status(400).json({ error: "No file received." });
+      res.json(parseEpub(req.body));
+    } catch (e) {
+      if (e instanceof ExtractError) return res.status(e.status).json({ error: e.message });
+      console.error("epub failed", e);
+      res.status(422).json({ error: "Couldn't read that EPUB. It may be damaged." });
+    }
+  }
+);
 
 function readTtsParams(src) {
   const text = typeof src.text === "string" ? src.text.trim() : "";
@@ -111,6 +129,13 @@ app.post("/api/tts/prefetch", rateLimit(120, 60_000), (req, res) => {
     return res.status(e.status || 400).json({ error: e.message });
   }
   res.status(204).end();
+});
+
+// Errors from body parsing (e.g. an upload that's too big) as JSON, not an HTML page.
+app.use("/api", (err, req, res, next) => {
+  if (err.type === "entity.too.large") return res.status(413).json({ error: "That file is too big (60 MB max)." });
+  console.error(err);
+  res.status(err.status || 500).json({ error: "Something went wrong." });
 });
 
 app.use(

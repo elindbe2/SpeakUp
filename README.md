@@ -10,6 +10,8 @@ Built to fix what's wrong with browser-based readers like read-aloud.com:
 ## Features
 
 - Paste a URL → the article text is extracted (ads, menus, footnotes, reference lists and promo boxes stripped), or paste text directly
+- Open **EPUB books** (DRM-free: Project Gutenberg, Standard Ebooks, etc.) or `.txt` files; Contents menu to jump between chapters; Gutenberg license text and printed tables of contents are skipped
+- Article images shown inline (never read aloud)
 - Starts speaking in about a second; upcoming paragraphs are generated ahead of time so there are no pauses
 - Highlights what's being read and scrolls along; tap any sentence to jump there
 - Speed 0.5×–3× without chipmunk pitch, sleep timer, skip headings

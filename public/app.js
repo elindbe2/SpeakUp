@@ -501,6 +501,10 @@ function prefetch(from) {
 }
 function clearAudioCache() {
   prefetched.clear();
+  if (isStreaming()) {
+    streamStop();
+    audio.removeAttribute("src");
+  }
 }
 
 function setLoading(on) { player.classList.toggle("loading", on); }
@@ -549,11 +553,20 @@ async function playIndex(i) {
   setLoading(true);
   state.retries = 0;
   prefetch(i + 1);
-  startAudio(ttsUrl(i), token);
+  if (canStream) {
+    streamStart(i);
+    playLoaded(token);
+  } else {
+    startAudio(ttsUrl(i), token);
+  }
 }
 
 function startAudio(url, token) {
   audio.src = url;
+  playLoaded(token);
+}
+
+function playLoaded(token) {
   audio.defaultPlaybackRate = settings.rate;
   audio.playbackRate = settings.rate;
   if ("preservesPitch" in audio) audio.preservesPitch = true;
@@ -569,13 +582,182 @@ function startAudio(url, token) {
   });
 }
 
+// ---------- continuous stream (Android, desktop) ----------
+// Every chunk is appended, back to back, to ONE audio stream (Media Source Extensions), with
+// a minute or two buffered ahead. The audio never stops between chunks, so phones don't freeze
+// the page when the screen is off, and even if they did, the buffered audio keeps playing.
+// iPhones don't support this for MP3, so they use one <audio> source per chunk instead.
+const canStream = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported?.("audio/mpeg");
+const BUFFER_AHEAD = 90; // seconds
+const stream = { ms: null, sb: null, url: null, timeline: [], next: 0, loading: false, token: 0, ctrl: null, ended: false };
+const isStreaming = () => !!stream.url && audio.src === stream.url;
+
+function streamStop() {
+  stream.token++;
+  stream.ctrl?.abort();
+  if (stream.url) URL.revokeObjectURL(stream.url);
+  Object.assign(stream, { ms: null, sb: null, url: null, timeline: [], loading: false, ended: false });
+}
+
+function streamStart(i) {
+  streamStop();
+  const token = stream.token;
+  stream.next = i;
+  stream.ms = new MediaSource();
+  stream.url = URL.createObjectURL(stream.ms);
+  audio.src = stream.url;
+  stream.ms.addEventListener(
+    "sourceopen",
+    () => {
+      if (token !== stream.token) return;
+      stream.sb = stream.ms.addSourceBuffer("audio/mpeg");
+      if (stream.sb.mode !== "sequence") stream.sb.mode = "sequence";
+      pumpStream(token);
+    },
+    { once: true }
+  );
+}
+
+function appendToStream(data) {
+  const sb = stream.sb;
+  return new Promise((resolve, reject) => {
+    const done = () => { cleanup(); resolve(); };
+    const fail = () => { cleanup(); reject(new Error("Couldn't add audio to the stream")); };
+    const cleanup = () => { sb.removeEventListener("updateend", done); sb.removeEventListener("error", fail); };
+    sb.addEventListener("updateend", done);
+    sb.addEventListener("error", fail);
+    try {
+      sb.appendBuffer(data);
+    } catch (e) {
+      cleanup();
+      reject(e);
+    }
+  });
+}
+
+async function appendWithRoom(data, token) {
+  try {
+    await appendToStream(data);
+  } catch (e) {
+    if (e.name !== "QuotaExceededError" || token !== stream.token) throw e;
+    // Out of buffer space (very long listening session): drop audio we've already played.
+    const upTo = audio.currentTime - 30;
+    if (upTo <= 0) throw e;
+    await new Promise((r) => { stream.sb.addEventListener("updateend", r, { once: true }); stream.sb.remove(0, upTo); });
+    await appendToStream(data);
+  }
+}
+
+const bufferedEnd = () => {
+  const b = stream.sb?.buffered;
+  return b && b.length ? b.end(b.length - 1) : 0;
+};
+
+// Load chunks until enough is buffered ahead. Called again from "timeupdate" as playback moves on,
+// so no timers are needed (timers are throttled in the background; media events are not).
+async function pumpStream(token) {
+  if (stream.loading || !stream.sb) return;
+  stream.loading = true;
+  try {
+    while (token === stream.token) {
+      if (stream.next >= state.chunks.length) {
+        if (!stream.ended && stream.ms.readyState === "open" && !stream.sb.updating) {
+          stream.ms.endOfStream();
+          stream.ended = true;
+        }
+        break;
+      }
+      if (bufferedEnd() - audio.currentTime > BUFFER_AHEAD) break;
+      const j = stream.next;
+      stream.next = nextIndex(j);
+      prefetch(j + 1); // let the server make upcoming chunks in parallel
+      const entry = { i: j, start: stream.sb.timestampOffset, end: null };
+      stream.timeline.push(entry);
+      let got = 0;
+      for (let attempt = 0; attempt < 3 && !got && token === stream.token; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 1000 * attempt));
+        try {
+          stream.ctrl = new AbortController();
+          const res = await fetch(ttsUrl(j), { signal: stream.ctrl.signal });
+          if (!res.ok) throw new Error(`voice error ${res.status}`);
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || token !== stream.token) break;
+            await appendWithRoom(value, token);
+            got += value.length;
+          }
+        } catch (e) {
+          if (e.name === "AbortError" || token !== stream.token) return;
+          if (got) break; // part of the chunk made it: keep going rather than repeat it
+        }
+      }
+      if (token !== stream.token) return;
+      if (!got) throw new Error("The voice service didn't respond.");
+      entry.end = stream.sb.timestampOffset;
+    }
+  } catch (e) {
+    if (token !== stream.token) return;
+    // Only an error if we've run out of audio; otherwise playback continues and we retry later.
+    if (bufferedEnd() - audio.currentTime < 1) {
+      state.playing = false;
+      audio.pause();
+      setLoading(false);
+      setPlayingUI(false);
+      setPlayerError(navigator.onLine === false ? "You're offline." : e.message, { retry: true });
+    }
+  } finally {
+    if (token === stream.token) stream.loading = false;
+  }
+}
+
+// Which chunk is playing right now, from the audio clock.
+function streamEntryAt(t) {
+  const tl = stream.timeline;
+  for (let k = tl.length - 1; k >= 0; k--) if (t + 0.05 >= tl[k].start) return tl[k];
+  return null;
+}
+function syncStreamPosition() {
+  const entry = streamEntryAt(audio.currentTime);
+  if (entry && entry.i !== state.idx) {
+    state.idx = entry.i;
+    markCurrent();
+    savePositionSoon();
+  }
+}
+// Seek within what's already buffered, if chunk i is there.
+function streamSeekTo(i) {
+  if (!isStreaming()) return false;
+  const entry = stream.timeline.find((e) => e.i === i);
+  if (!entry) return false;
+  const b = stream.sb.buffered;
+  for (let k = 0; k < b.length; k++) {
+    if (entry.start + 0.01 >= b.start(k) && entry.start < b.end(k)) {
+      audio.currentTime = entry.start + 0.01;
+      state.idx = i;
+      markCurrent();
+      updateProgress();
+      savePositionSoon();
+      return true;
+    }
+  }
+  return false;
+}
+
 audio.addEventListener("playing", () => {
-  if (isOurAudio()) setLoading(false);
+  if (isOurAudio() || isStreaming()) setLoading(false);
 });
 audio.addEventListener("waiting", () => {
-  if (isOurAudio() && state.playing) setLoading(true);
+  if ((isOurAudio() || isStreaming()) && state.playing) setLoading(true);
 });
 audio.addEventListener("error", () => {
+  if (isStreaming() && state.playing) {
+    state.playing = false;
+    setLoading(false);
+    setPlayingUI(false);
+    setPlayerError("Playback failed.", { retry: true });
+    return;
+  }
   if (!isOurAudio() || !state.playing) return;
   const token = state.playToken;
   if (state.retries < 2) {
@@ -592,22 +774,27 @@ audio.addEventListener("error", () => {
 });
 
 audio.addEventListener("ended", () => {
-  if (!state.playing || !isOurAudio()) return;
-  advance();
+  if (!state.playing) return;
+  if (isStreaming()) return finished();
+  if (isOurAudio()) advance();
 });
 audio.addEventListener("timeupdate", () => {
+  if (isStreaming()) {
+    syncStreamPosition();
+    if (!stream.loading && bufferedEnd() - audio.currentTime < BUFFER_AHEAD) pumpStream(stream.token);
+  }
   updateProgress();
   checkSleep();
 });
 audio.addEventListener("pause", () => {
   // Paused by the system (headphones unplugged, phone call, another app).
-  if (state.playing && !audio.ended && isOurAudio() && !player.classList.contains("loading")) {
+  if (state.playing && !audio.ended && (isOurAudio() || isStreaming()) && !player.classList.contains("loading")) {
     state.playing = false;
     setPlayingUI(false);
   }
 });
 audio.addEventListener("play", () => {
-  if (isOurAudio() && !state.playing) {
+  if ((isOurAudio() || isStreaming()) && !state.playing) {
     state.playing = true;
     setPlayingUI(true);
   }
@@ -641,6 +828,14 @@ function play() {
   if (!state.chunks.length) return;
   if (!settings.voice) return setPlayerError("No voices are available right now.");
   unlockAudio();
+  if (!isDevice(settings.voice) && isStreaming() && audio.paused && !audio.ended && stream.timeline.some((e) => e.i === state.idx)) {
+    state.playing = true;
+    setPlayingUI(true);
+    audio.playbackRate = settings.rate;
+    if (streamEntryAt(audio.currentTime)?.i !== state.idx) streamSeekTo(state.idx);
+    audio.play().catch(() => playIndex(state.idx));
+    return;
+  }
   if (!isDevice(settings.voice) && isOurAudio() && audio.src.startsWith(ttsUrl(state.idx)) && audio.paused && !audio.ended && audio.currentTime > 0) {
     state.playing = true;
     setPlayingUI(true);
@@ -663,14 +858,21 @@ function pause() {
 
 function stopPlayback() {
   pause();
+  streamStop();
   audio.removeAttribute("src");
   audio.load();
 }
 
 function jumpTo(i, autoplay = state.playing) {
   i = Math.max(0, Math.min(state.chunks.length - 1, i));
+  // Already buffered (e.g. next/previous sentence): just move the playhead.
+  if (streamSeekTo(i)) {
+    if (autoplay && audio.paused) play();
+    return;
+  }
   if (autoplay) return playIndex(i);
   state.playToken++;
+  streamStop();
   audio.pause();
   audio.removeAttribute("src");
   state.idx = i;
@@ -682,6 +884,14 @@ function jumpTo(i, autoplay = state.playing) {
 
 $("playBtn").addEventListener("click", () => (state.playing ? pause() : play()));
 $("prevBtn").addEventListener("click", () => {
+  if (isStreaming() && state.playing) {
+    const entry = streamEntryAt(audio.currentTime);
+    if (entry && audio.currentTime - entry.start > 3) {
+      audio.currentTime = entry.start + 0.01;
+      return;
+    }
+    return jumpTo(state.idx - 1);
+  }
   if (!isDevice(settings.voice) && state.playing && audio.currentTime > 3) {
     audio.currentTime = 0;
     return;
@@ -754,7 +964,11 @@ function updateProgress(forceFrac) {
   if (forceFrac != null) frac = forceFrac;
   else {
     let within = 0;
-    if (!isDevice(settings.voice) && isOurAudio() && state.chunks[state.idx]) {
+    const entry = isStreaming() ? stream.timeline.find((e) => e.i === state.idx) : null;
+    if (entry) {
+      const len = (entry.end ?? entry.start + state.chunks[state.idx].spoken.length / CHARS_PER_SEC) - entry.start;
+      within = len > 0 ? Math.min(1, Math.max(0, (audio.currentTime - entry.start) / len)) : 0;
+    } else if (!isDevice(settings.voice) && isOurAudio() && state.chunks[state.idx]) {
       // While a chunk is still streaming its duration is unknown, so estimate it.
       const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : state.chunks[state.idx].spoken.length / CHARS_PER_SEC;
       within = Math.min(1, audio.currentTime / d);
@@ -820,7 +1034,8 @@ if ("mediaSession" in navigator) {
     else jumpTo(state.idx - 1);
   });
   set("seekforward", () => {
-    if (!isDevice(settings.voice) && Number.isFinite(audio.duration) && audio.duration - audio.currentTime > 10) audio.currentTime += 10;
+    if (isStreaming() && bufferedEnd() - audio.currentTime > 10) audio.currentTime += 10;
+    else if (!isStreaming() && !isDevice(settings.voice) && Number.isFinite(audio.duration) && audio.duration - audio.currentTime > 10) audio.currentTime += 10;
     else jumpTo(nextIndex(state.idx));
   });
 }

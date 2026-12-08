@@ -29,6 +29,8 @@ setInterval(() => {
   for (const [k, v] of hits) if (v.t < cutoff) hits.delete(k);
 }, 60 * 1000).unref();
 
+app.get("/healthz", (req, res) => res.type("text").send("ok"));
+
 app.get("/api/voices", (req, res) => {
   res.json({ voices: listVoices(), default: defaultVoice() });
 });

@@ -1,0 +1,18 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Free plan: 512 MB RAM, sleeps after 15 minutes without visitors (first visit after
+# that takes about a minute to wake up). Kokoro needs more memory, so it's left off here.
+services:
+  - type: web
+    name: speakup
+    runtime: node
+    plan: free
+    branch: claude/hopeful-carson-lzare9
+    buildCommand: npm ci --omit=optional
+    startCommand: node server/index.js
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: TTS_CACHE_MB
+        value: "100"

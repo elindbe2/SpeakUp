@@ -38,6 +38,12 @@ docker build -t speakup --build-arg KOKORO=1 .  # plus Kokoro
 docker run -p 3000:3000 speakup
 ```
 
+## Deploy for free (Render)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/elindbe2/SpeakUp)
+
+`render.yaml` sets up a free web service with the Microsoft voices. The free plan sleeps after 15 minutes without visitors; the first visit after that takes about a minute to wake up. Kokoro needs ~1.5 GB of RAM, so it needs a paid instance (add `ENABLE_KOKORO=1` and change the build command to `npm ci`).
+
 ## Configuration (environment variables)
 
 | Variable | What it does |

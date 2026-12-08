@@ -438,19 +438,16 @@ $("inputForm").addEventListener("submit", async (e) => {
   openAndPlay(doc);
 });
 
-$("pasteBtn").addEventListener("click", async () => {
-  try {
-    const text = await navigator.clipboard.readText();
-    if (text) {
-      $("input").value = text;
-      $("formError").hidden = true;
-      if (looksLikeUrl(text)) $("inputForm").requestSubmit();
-      return;
-    }
-  } catch {}
-  $("input").focus();
-  $("formError").textContent = "Couldn't read the clipboard. Long-press the box and choose Paste.";
-  $("formError").hidden = false;
+// Pasting a link into the empty box starts reading straight away. (The paste is a user
+// gesture, so audio is allowed to start.)
+$("input").addEventListener("paste", (e) => {
+  const text = e.clipboardData?.getData("text") || "";
+  if ($("input").value.trim() || !looksLikeUrl(text)) return;
+  e.preventDefault();
+  $("input").value = text.trim();
+  $("formError").hidden = true;
+  unlockAudio();
+  $("inputForm").requestSubmit();
 });
 
 // ---------- audio ----------

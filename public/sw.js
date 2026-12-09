@@ -1,5 +1,5 @@
 // Keeps the app shell available offline; everything else goes to the network.
-const CACHE = "speakup-v4";
+const CACHE = "speakup-v5";
 const SHELL = ["/", "/index.html", "/styles.css", "/app.js", "/icon.svg", "/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {

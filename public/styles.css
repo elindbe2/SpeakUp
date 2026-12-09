@@ -164,3 +164,5 @@ input[type="range"] { width: 100%; accent-color: var(--accent); height: 32px; }
 .toc-item.active { color: var(--accent); font-weight: 700; }
 body.dragging #inputForm textarea { border-color: var(--accent); border-style: dashed; background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 #fileBtn { padding: 0 14px; }
+
+.version { margin: 18px 0 4px; font-size: 12px; opacity: 0.55; text-align: center; }

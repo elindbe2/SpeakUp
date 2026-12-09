@@ -1183,6 +1183,7 @@ async function loadVoices() {
     const res = await fetch("/api/voices");
     const data = await res.json();
     state.voices = data.voices || [];
+    if (data.version) $("versionLabel").textContent = `Version ${data.version}${canStream ? "" : " · basic player"}`;
     const known = state.voices.some((v) => v.id === settings.voice) || isDevice(settings.voice);
     if (!known) {
       settings.voice = data.default || (state.deviceVoices.length ? `device:${bestDeviceVoice().voiceURI}` : null);

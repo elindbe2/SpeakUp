@@ -1,11 +1,23 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execSync } from "node:child_process";
 import { extractArticle, ExtractError } from "./extract.js";
 import { parseEpub } from "./epub.js";
 import { listVoices, defaultVoice, getJob, loadKokoro } from "./tts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Which commit is running, so you can tell whether a deploy picked up the latest code.
+const VERSION = (() => {
+  const fromEnv = process.env.RENDER_GIT_COMMIT || process.env.SOURCE_COMMIT;
+  if (fromEnv) return fromEnv.slice(0, 7);
+  try {
+    return execSync("git log -1 --format=%h", { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim() || "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1); // behind Render/Fly/etc., so rate limiting sees real client IPs
@@ -30,10 +42,10 @@ setInterval(() => {
   for (const [k, v] of hits) if (v.t < cutoff) hits.delete(k);
 }, 60 * 1000).unref();
 
-app.get("/healthz", (req, res) => res.type("text").send("ok"));
+app.get("/healthz", (req, res) => res.type("text").send(`ok ${VERSION}`));
 
 app.get("/api/voices", (req, res) => {
-  res.json({ voices: listVoices(), default: defaultVoice() });
+  res.json({ voices: listVoices(), default: defaultVoice(), version: VERSION });
 });
 
 app.get("/api/extract", rateLimit(30, 60_000), async (req, res) => {
